@@ -370,7 +370,7 @@ fn edit_form(
     let (values, parameter_text) = editor_values(existing);
     let placeholders = [
         "e.g. Production Database",
-        "i-0123456789abcdef0",
+        "i-0123456789abcdef0 or asg:my-group",
         "AWS Default",
         "AWS Default",
         "Custom SSM document name",
@@ -655,7 +655,7 @@ fn connection_from_fields(
         anyhow::bail!("Enter a session name.");
     }
     if fields[1].trim().is_empty() {
-        anyhow::bail!("Enter the SSM target instance or managed node.");
+        anyhow::bail!("Enter an SSM target ID or an Auto Scaling group as asg:group-name.");
     }
     if standard {
         for (index, name) in [(6, "remote"), (7, "local")] {

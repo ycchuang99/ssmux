@@ -205,10 +205,6 @@ impl ManagedConnection {
         let Some(process) = &mut self.process else {
             return;
         };
-        let output = process.output();
-        if self.forced_failure.is_none() {
-            self.status.diagnostics = output.diagnostics.clone();
-        }
         if self.exited.is_none() {
             match process.child.try_wait() {
                 Ok(Some(status)) => {
@@ -231,6 +227,12 @@ impl ManagedConnection {
             {
                 return;
             }
+            // Read the final diagnostics after both readers have drained.
+            let output = if self.forced_failure.is_none() {
+                process.sync_output(&mut self.status.diagnostics)
+            } else {
+                Default::default()
+            };
             self.process = None;
             self.status.pid = None;
             self.started_at = None;
@@ -243,6 +245,11 @@ impl ManagedConnection {
                 let kind = self
                     .forced_failure
                     .take()
+                    .or_else(|| {
+                        output
+                            .destination_failed
+                            .then_some(FailureKind::TargetUnavailable)
+                    })
                     .unwrap_or_else(|| classify_failure(&self.status.diagnostics));
                 self.status
                     .diagnostics
@@ -260,16 +267,13 @@ impl ManagedConnection {
         if self.status.state == ConnectionState::Stopping {
             return;
         }
+        let output = process.sync_output(&mut self.status.diagnostics);
         if woke {
             self.terminate_with_failure(
                 FailureKind::Network,
                 "Mac resumed from sleep; reconnect to establish a fresh tunnel.",
             );
-        } else if output
-            .diagnostics
-            .to_ascii_lowercase()
-            .contains("connection to destination port failed")
-        {
+        } else if output.destination_failed {
             self.terminate_with_failure(
                 FailureKind::TargetUnavailable,
                 "The plugin reported that the destination port is unreachable.",
@@ -493,10 +497,12 @@ fn classify_failure(text: &str) -> FailureKind {
     .any(|word| text.contains(word))
     {
         FailureKind::PortInUse
-    } else if text.contains("session-manager-plugin")
-        && ["not found", "no such file", "not installed"]
-            .iter()
-            .any(|word| text.contains(word))
+    } else if text.contains("aws: command not found")
+        || text.contains("aws: not found")
+        || (text.contains("session-manager-plugin")
+            && ["not found", "no such file", "not installed"]
+                .iter()
+                .any(|word| text.contains(word)))
     {
         FailureKind::MissingDependency
     } else if [

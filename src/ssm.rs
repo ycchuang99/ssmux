@@ -11,15 +11,55 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::config::ConnectionConfig;
+use crate::{aws_settings, config::ConnectionConfig};
 
 const OUTPUT_LIMIT: usize = 8 * 1024;
 
-#[derive(Clone, Default)]
-pub struct SessionOutput {
-    pub diagnostics: String,
-    pub ready: bool,
+// Keep discovery and the tunnel in the same process group so Cancel stops either phase.
+const ASG_SESSION_SCRIPT: &str = r#"
+filters=$1
+profile=$2
+region=$3
+shift 3
+
+run_aws() {
+    runner=$1
+    shift
+    if [ -n "$region" ]; then set -- --region "$region" "$@"; fi
+    if [ -n "$profile" ]; then set -- --profile "$profile" "$@"; fi
+    "$runner" aws "$@"
+}
+
+result=$(run_aws command ssm describe-instance-information --filters "$filters" \
+    --query "sort(InstanceInformationList[?PingStatus=='Online' && ResourceType=='EC2Instance'].InstanceId)[0]" \
+    --output json) || exit $?
+case "$result" in
+    null)
+        printf '%s\n' 'TargetNotConnected: No SSM Online EC2 instance found in this Auto Scaling group.' >&2
+        exit 1 ;;
+    \"i-*\")
+        target=${result#\"}
+        target=${target%\"} ;;
+    *)
+        printf '%s\n' 'AWS CLI returned an unexpected Auto Scaling group lookup result.' >&2
+        exit 1 ;;
+esac
+printf 'Selected SSM target %s\n' "$target" >&2
+run_aws exec ssm start-session --target "$target" "$@"
+"#;
+
+#[derive(Default)]
+struct SessionOutput {
+    diagnostics: String,
+    dirty: bool,
+    flags: SessionFlags,
     session_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SessionFlags {
+    pub ready: bool,
+    pub destination_failed: bool,
 }
 
 pub struct SessionProcess {
@@ -55,11 +95,16 @@ impl SessionProcess {
         }
     }
 
-    pub fn output(&self) -> SessionOutput {
-        self.output
+    pub fn sync_output(&self, diagnostics: &mut String) -> SessionFlags {
+        let mut output = self
+            .output
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+            .unwrap_or_else(|error| error.into_inner());
+        if output.dirty {
+            diagnostics.clone_from(&output.diagnostics);
+            output.dirty = false;
+        }
+        output.flags
     }
 
     pub fn output_finished(&self) -> bool {
@@ -88,7 +133,7 @@ pub fn spawn_session(config: &ConnectionConfig) -> Result<SessionProcess> {
     if expected_port == Some(0) {
         anyhow::bail!("localPortNumber must be a port from 1 to 65535");
     }
-    let mut command = command_for(config);
+    let mut command = command_for(config)?;
     let child = command
         .process_group(0)
         .kill_on_drop(true)
@@ -168,7 +213,7 @@ fn record_line(
             .and_then(|line| line.split_once(" opened for sessionId "))
         {
             if let Ok(port) = port.parse::<u16>() {
-                output.ready |= port != 0
+                output.flags.ready |= port != 0
                     && expected_port.is_none_or(|expected| expected == port)
                     && output.session_id.as_deref() == Some(id.trim_end_matches('.'));
             }
@@ -182,6 +227,10 @@ fn record_line(
         sanitize_diagnostic(line)
     };
     *private_key = (begins_key || *private_key) && !ends_key;
+    output.flags.destination_failed |= sanitized
+        .to_ascii_lowercase()
+        .contains("connection to destination port failed");
+    output.dirty = true;
     output.diagnostics.push_str(&sanitized);
     output.diagnostics.push('\n');
     if output.diagnostics.len() > OUTPUT_LIMIT {
@@ -253,40 +302,40 @@ pub fn is_interactive(config: &ConnectionConfig) -> bool {
     )
 }
 
-fn command_for(config: &ConnectionConfig) -> Command {
-    let mut command = Command::new("aws");
-    // Finder launches do not inherit the shell's Homebrew paths.
-    let mut paths =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
-    for directory in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/local/sessionmanagerplugin/bin",
-        "/usr/bin",
-        "/bin",
-    ] {
-        let path = std::path::PathBuf::from(directory);
-        if !paths.contains(&path) {
-            paths.push(path);
+fn command_for(config: &ConnectionConfig) -> Result<Command> {
+    let mut command = if let Some(group) = config.target.strip_prefix("asg:") {
+        if group.trim().is_empty() {
+            anyhow::bail!("asg: requires an Auto Scaling group name");
         }
-    }
-    if let Ok(path) = std::env::join_paths(paths) {
-        command.env("PATH", path);
-    }
-    command.env("AWS_PAGER", "");
-    command.env("AWS_CLI_AUTO_PROMPT", "off");
-    if let Some(profile) = &config.profile {
-        command.arg("--profile").arg(profile);
-    }
-    if let Some(region) = &config.region {
-        command.arg("--region").arg(region);
-    }
-
-    command
-        .arg("ssm")
-        .arg("start-session")
-        .arg("--target")
-        .arg(&config.target);
+        if config.extra_args.iter().any(|arg| {
+            matches!(
+                arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag),
+                "--profile" | "--region" | "--endpoint-url" | "--target" | "--no-sign-request"
+            )
+        }) {
+            anyhow::bail!("extra_args cannot override AWS lookup settings for an asg: target");
+        }
+        let filters = serde_json::json!([{
+            "Key": "tag:aws:autoscaling:groupName",
+            "Values": [group]
+        }]);
+        let mut command = aws_settings::command("/bin/sh");
+        command.args(["-c", ASG_SESSION_SCRIPT, "ssmux-asg"]);
+        command.arg(filters.to_string());
+        command.arg(config.profile.as_deref().unwrap_or_default());
+        command.arg(config.region.as_deref().unwrap_or_default());
+        command
+    } else {
+        let mut command = aws_settings::command("aws");
+        if let Some(profile) = &config.profile {
+            command.arg("--profile").arg(profile);
+        }
+        if let Some(region) = &config.region {
+            command.arg("--region").arg(region);
+        }
+        command.args(["ssm", "start-session", "--target", &config.target]);
+        command
+    };
     if let Some(document_name) = &config.document_name {
         command.arg("--document-name").arg(document_name);
     }
@@ -294,7 +343,7 @@ fn command_for(config: &ConnectionConfig) -> Command {
         command.arg("--parameters").arg(parameters);
     }
     command.args(&config.extra_args);
-    command
+    Ok(command)
 }
 
 fn parameters_argument(parameters: &BTreeMap<String, String>) -> Option<String> {
@@ -321,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_matches_this_sessions_stdout_and_expected_port() {
-        async fn capture(script: &str) -> super::SessionOutput {
+        async fn capture(script: &str) -> super::SessionFlags {
             let child = tokio::process::Command::new("/bin/sh")
                 .args(["-c", script])
                 .stdout(std::process::Stdio::piped())
@@ -337,7 +386,7 @@ mod tests {
             })
             .await
             .unwrap();
-            process.output()
+            process.sync_output(&mut String::new())
         }
         for script in [
             "printf 'Port 15432 opened for sessionId current.\\n'",
@@ -346,6 +395,19 @@ mod tests {
             "printf 'Starting session with SessionId: current\\nPort 15432 opened for sessionId current.\\n' >&2",
         ] { assert!(!capture(script).await.ready, "{script}"); }
         assert!(capture("printf 'Starting session with SessionId: current\\nPort 15432 opened for sessionId current.\\n'").await.ready);
+    }
+
+    #[tokio::test]
+    async fn destination_failure_survives_diagnostic_rotation() {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(super::SessionOutput::default()));
+        let text = format!(
+            "Connection to destination port failed\n{}\n",
+            "normal log entry\n".repeat(600)
+        );
+        super::capture_output(text.as_bytes(), output.clone(), None, false).await;
+        let output = output.lock().unwrap();
+        assert!(!output.diagnostics.contains("failed"));
+        assert!(output.flags.destination_failed);
     }
 
     #[tokio::test]
@@ -414,7 +476,7 @@ mod tests {
             auto_reconnect: false,
             pinned: false,
         };
-        let command = super::command_for(&config);
+        let command = super::command_for(&config).unwrap();
         let args = command
             .as_std()
             .get_args()
@@ -441,5 +503,73 @@ mod tests {
         let paths = std::env::split_paths(path).collect::<Vec<_>>();
         assert!(paths.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
         assert!(paths.contains(&std::path::PathBuf::from("/usr/local/bin")));
+    }
+
+    #[tokio::test]
+    async fn auto_scaling_target_is_resolved_for_each_session_attempt() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let config: ConnectionConfig = toml::from_str(
+            r#"
+name = "stage"
+target = "asg:service-bear-stage"
+profile = "work profile"
+region = "ap-northeast-1"
+document_name = "AWS-StartPortForwardingSession"
+"#,
+        )
+        .unwrap();
+        let directory = std::env::temp_dir().join(format!("ssmux-asg-test-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let aws = directory.join("aws");
+        fs::write(
+            &aws,
+            r#"#!/bin/sh
+[ "$1" = --profile ] && [ "$2" = 'work profile' ] &&
+    [ "$3" = --region ] && [ "$4" = ap-northeast-1 ] && [ "$5" = ssm ] || exit 2
+case "$6" in
+    describe-instance-information)
+        [ "$7" = --filters ] &&
+            [ "$8" = '[{"Key":"tag:aws:autoscaling:groupName","Values":["service-bear-stage"]}]' ] || exit 2
+        printf '%s\n' "$DISCOVERY_RESULT" ;;
+    start-session)
+        [ "$7" = --target ] && [ "$9" = --document-name ] &&
+            [ "${10}" = AWS-StartPortForwardingSession ] || exit 2
+        printf '%s' "$8" ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&aws, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut results = Vec::new();
+        for result in [
+            r#""i-0123456789abcdef0""#,
+            r#""i-0fedcba9876543210""#,
+            "null",
+        ] {
+            results.push(
+                super::command_for(&config)
+                    .unwrap()
+                    .env("PATH", &directory)
+                    .env("DISCOVERY_RESULT", result)
+                    .output()
+                    .await
+                    .unwrap(),
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+
+        for (output, expected) in results
+            .iter()
+            .zip(["i-0123456789abcdef0", "i-0fedcba9876543210"])
+        {
+            assert!(output.status.success(), "{:?}", output);
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+        assert!(!results[2].status.success());
+        assert!(results[2].stdout.is_empty());
+        assert!(String::from_utf8_lossy(&results[2].stderr).contains("No SSM Online EC2 instance"));
     }
 }

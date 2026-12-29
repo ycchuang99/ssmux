@@ -80,6 +80,12 @@ portNumber = "5432"
 localPortNumber = "15432"
 ```
 
+To use an Auto Scaling group, set **SSM Target** in the editor or `target` in TOML to `asg:<group-name>`, such as `asg:my-stage-group`.
+On each connection attempt, SSMux uses the session's AWS profile and region to find EC2 instances in the named group with SSM status `Online`.
+If several instances match, SSMux uses the first instance ID in alphabetical order.
+If none match, SSMux reports that the target is unavailable.
+Group lookup requires `ssm:DescribeInstanceInformation` in addition to the permissions for the session.
+
 Parameters are passed as JSON to the AWS CLI, preserving commas, quotes, and spaces in values. Extra AWS CLI arguments can be supplied with `extra_args`.
 
 ## Development
