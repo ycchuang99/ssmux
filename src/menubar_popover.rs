@@ -13,8 +13,8 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, 
 use tao::event_loop::EventLoopProxy;
 use tray_icon::menu::{ContextMenu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
-pub const WIDTH: f64 = 400.;
-pub const ROW_HEIGHT: f64 = 72.;
+pub const WIDTH: f64 = 432.;
+pub const ROW_HEIGHT: f64 = 84.;
 const MAX_LIST_HEIGHT: f64 = 400.;
 
 pub struct PopoverState {
@@ -79,7 +79,13 @@ impl SessionPopover {
         popover.setContentViewController(Some(&controller));
         let content = NSView::new(mtm);
         controller.setView(&content);
-        let title = NSTextField::labelWithString(&NSString::from_str("SSMux"), mtm);
+        let title = NSTextField::labelWithString(
+            &NSString::from_str(concat!("SSMux  ", env!("CARGO_PKG_VERSION"))),
+            mtm,
+        );
+        if let Ok(path) = std::env::current_exe() {
+            title.setToolTip(Some(&NSString::from_str(&path.to_string_lossy())));
+        }
         title.setFont(Some(&NSFont::boldSystemFontOfSize(15.)));
         content.addSubview(&title);
         let summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
@@ -93,9 +99,11 @@ impl SessionPopover {
         let search = NSSearchField::new(mtm);
         search.setControlSize(NSControlSize::Small);
         search.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        search.setPlaceholderString(Some(&NSString::from_str("Search sessions")));
+        search.setPlaceholderString(Some(&NSString::from_str(
+            "Search by name, port, host or target",
+        )));
         search.setToolTip(Some(&NSString::from_str(
-            "Search name, host, target, profile or region",
+            "Search by name, local or remote port, host, target, profile or region",
         )));
         search.setAccessibilityLabel(Some(&NSString::from_str("Search Sessions")));
         search.setSendsSearchStringImmediately(true);
@@ -232,7 +240,7 @@ impl SessionPopover {
         let empty_text = if self.query().trim().is_empty() {
             "Create your first forwarding session below.\nChoose an AWS profile, then enter the target and ports."
         } else {
-            "No matching sessions. Try another name, host or profile."
+            "No matching sessions. Try a name, port or target."
         };
         if *previous == next
             && (!rows.is_empty() || state.empty.stringValue().to_string() == empty_text)
@@ -318,7 +326,7 @@ impl SessionPopover {
             rect(12., footer_height, WIDTH - 24., 1.),
         );
         set_frame(&state.add, rect(8., 7., 132., 26.));
-        set_frame(&state.setup_status, rect(WIDTH - 170., 11., 132., 18.));
+        set_frame(&state.setup_status, rect(WIDTH - 252., 11., 214., 18.));
         set_frame(&state.setup, rect(WIDTH - 36., 7., 24., 26.));
         state.notice.setHidden(notice_height == 0.);
         set_frame(

@@ -185,8 +185,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         let connection = &config.connections[index];
                         let status = manager.statuses().into_iter().find(|status| status.name == item.name).context("session not found")?;
                         if event.id == *item.copy.id() {
-                            copy_text(&local_address(connection).context("this session has no local port")?)?;
-                            panel.set_feedback("Address copied");
+                            let address = local_address(connection).context("this session has no local port")?;
+                            copy_text(&address)?;
+                            panel.set_feedback(&format!("Copied {address}"));
                             return Ok(());
                         } else if event.id == *item.diagnostics.id() {
                             panel.close(); show_diagnostics(&status)?; return Ok(());
@@ -226,7 +227,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
                             if setup_task.is_none() { setup_task = Some(discover_settings(setup_tx.clone())); }
                             panel.set_setup_status("Checking local setup…");
                             return Ok(());
-                        } else if event.id == item.recovery && !matches!(status.failure_kind, Some(FailureKind::Network | FailureKind::Timeout)) {
+                        } else if event.id == item.recovery {
                             panel.close(); show_diagnostics(&status)?; return Ok(());
                         } else {
                             match status.state {
@@ -601,16 +602,26 @@ fn visible_connections(config: &Config, query: &str) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, connection)| {
-            query.is_empty()
-                || [
-                    connection.name.as_str(),
-                    connection.target.as_str(),
-                    connection.parameters.get("host").map_or("", String::as_str),
-                    connection.profile.as_deref().unwrap_or(""),
-                    connection.region.as_deref().unwrap_or(""),
-                ]
-                .iter()
-                .any(|value| value.to_lowercase().contains(&query))
+            if query.is_empty() {
+                return true;
+            }
+            let address = local_address(connection);
+            let fields = [
+                connection.name.as_str(),
+                connection.target.as_str(),
+                connection.parameters.get("host").map_or("", String::as_str),
+                connection
+                    .parameters
+                    .get("portNumber")
+                    .map_or("", String::as_str),
+                address.as_deref().unwrap_or(""),
+                connection.profile.as_deref().unwrap_or(""),
+                connection.region.as_deref().unwrap_or(""),
+            ]
+            .map(str::to_lowercase);
+            query
+                .split_whitespace()
+                .all(|term| fields.iter().any(|field| field.contains(term)))
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -696,6 +707,8 @@ target = "i-stage"
 profile = "staging"
 [connections.parameters]
 host = "db.stage.example.test"
+localPortNumber = "15432"
+portNumber = "5432"
 [[connections]]
 name = "Production Database"
 target = "i-prod"
@@ -713,6 +726,9 @@ pinned = true
         assert_eq!(visible_connections(&config, ""), vec![1, 2, 0]);
         assert_eq!(visible_connections(&config, " STAGING "), vec![2, 0]);
         assert_eq!(visible_connections(&config, "db.stage"), vec![0]);
+        assert_eq!(visible_connections(&config, "localhost:15432"), vec![0]);
+        assert_eq!(visible_connections(&config, "15432 STAGING"), vec![0]);
+        assert!(visible_connections(&config, "production 15432").is_empty());
         assert_eq!(visible_connections(&config, "NORTHEAST"), vec![1]);
         assert!(visible_connections(&config, "missing").is_empty());
         assert_eq!(config.connections[0].name, "Stage Database");

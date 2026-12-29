@@ -12,7 +12,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSBezelStyle, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSControlSize, NSFont, NSImage, NSImageSymbolConfiguration, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTextField, NSTitlePosition, NSView, NSWorkspace,
+    NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSTitlePosition, NSView, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use tao::event_loop::EventLoopProxy;
@@ -32,6 +32,7 @@ pub struct RowState {
     layout_action: MenuId,
     recovery: Retained<NSButton>,
     status: Retained<NSTextField>,
+    state_label: Retained<NSTextField>,
     dot: Retained<NSTextField>,
     spinner: Retained<NSProgressIndicator>,
     last_status: RefCell<Option<LastStatus>>,
@@ -101,14 +102,14 @@ impl ConnectionRow {
         } else {
             connection.name.clone()
         };
-        let name = label(&title, rect(40., 40., WIDTH - 160., 20.), mtm);
+        let name = label(&title, rect(40., 54., WIDTH - 184., 20.), mtm);
         name.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
         name.setToolTip(Some(&NSString::from_str(&connection.name)));
         header.addSubview(&name);
         let address = crate::menubar::local_address(connection);
         let route = label(
             address.as_deref().unwrap_or("No local address"),
-            rect(58., 16., 200., 20.),
+            rect(40., 32., 200., 20.),
             mtm,
         );
         route.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12., 0.)));
@@ -116,14 +117,25 @@ impl ConnectionRow {
         route.sizeToFit();
         header.addSubview(&route);
         let copy = icon_button("doc.on.doc", "Copy Local Address", mtm);
-        copy.setFrame(rect(60. + route.frame().size.width, 10., 28., 28.));
+        copy.setFrame(rect(44. + route.frame().size.width, 26., 28., 28.));
         copy.setHidden(address.is_none());
         copy.setAccessibilityLabel(Some(&NSString::from_str(&format!(
             "Copy local address for {}",
             connection.name
         ))));
         header.addSubview(&copy);
-        let dot = label("○", rect(40., 16., 16., 18.), mtm);
+        let target_text = target_caption(&connection.target);
+        let target = label(&target_text, rect(40., 9., WIDTH - 56., 18.), mtm);
+        target.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        target.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        target.setToolTip(Some(&NSString::from_str(&target_text)));
+        header.addSubview(&target);
+        let state_label = label("", rect(WIDTH - 202., 31., 184., 18.), mtm);
+        state_label.setAlignment(NSTextAlignment::Right);
+        state_label.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        state_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        header.addSubview(&state_label);
+        let dot = label("○", rect(16., 31., 16., 18.), mtm);
         dot.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
         header.addSubview(&dot);
         let spinner = NSProgressIndicator::new(mtm);
@@ -131,11 +143,11 @@ impl ConnectionRow {
         spinner.setControlSize(NSControlSize::Small);
         spinner.setIndeterminate(true);
         spinner.setDisplayedWhenStopped(false);
-        spinner.setFrame(rect(40., 16., 16., 16.));
+        spinner.setFrame(rect(14., 32., 16., 16.));
         spinner.setHidden(true);
         header.addSubview(&spinner);
         let status = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
-        status.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        status.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
         status.setTextColor(Some(&NSColor::labelColor()));
         status.setHidden(true);
         view.addSubview(&status);
@@ -150,16 +162,16 @@ impl ConnectionRow {
         recovery.setHidden(true);
         view.addSubview(&recovery);
         let button = NSButton::new(mtm);
-        button.setFrame(rect(WIDTH - 112., 38., 72., 24.));
+        button.setFrame(rect(WIDTH - 136., 52., 94., 24.));
         button.setBezelStyle(NSBezelStyle::Push);
         button.setControlSize(NSControlSize::Small);
         button.setFont(Some(&NSFont::systemFontOfSize(12.)));
         header.addSubview(&button);
         let disclosure = icon_button("chevron.right", "Show Session Details", mtm);
-        disclosure.setFrame(rect(8., 34., 28., 28.));
+        disclosure.setFrame(rect(8., 50., 28., 28.));
         header.addSubview(&disclosure);
         let more = NSButton::new(mtm);
-        more.setFrame(rect(WIDTH - 36., 38., 24., 24.));
+        more.setFrame(rect(WIDTH - 38., 52., 26., 24.));
         more.setBezelStyle(NSBezelStyle::Push);
         more.setControlSize(NSControlSize::Small);
         more.setFont(Some(&NSFont::systemFontOfSize(12.)));
@@ -190,6 +202,7 @@ impl ConnectionRow {
             layout_action,
             recovery,
             status,
+            state_label,
             dot,
             spinner,
             last_status: RefCell::new(None),
@@ -357,6 +370,9 @@ impl ConnectionRow {
         } else {
             status_text
         };
+        row.state_label.setStringValue(&NSString::from_str(status));
+        row.state_label
+            .setToolTip(Some(&NSString::from_str(status_description)));
         row.dot.setStringValue(&NSString::from_str(match state {
             ConnectionState::Running => "✓",
             ConnectionState::Stopped => "○",
@@ -398,7 +414,6 @@ impl ConnectionRow {
             Some(FailureKind::SsoExpired) => "Sign In…",
             Some(FailureKind::PortInUse) => "Change Port…",
             Some(FailureKind::MissingDependency) => "Check Setup",
-            Some(FailureKind::Network | FailureKind::Timeout) => "Reconnect",
             _ => "Details…",
         };
         row.recovery.setTitle(&NSString::from_str(recovery_title));
@@ -447,6 +462,13 @@ fn status_hint(
         format!("Retry {retry_attempt} of 3 · Click Cancel to stop.")
     } else {
         String::new()
+    }
+}
+
+fn target_caption(target: &str) -> String {
+    match target.strip_prefix("asg:") {
+        Some(group) => format!("ASG · {group}"),
+        None => format!("Target · {target}"),
     }
 }
 
@@ -598,6 +620,12 @@ mod tests {
             "Retry 2 of 3 · Click Cancel to stop."
         );
         assert!(!status_hint(ConnectionState::Stopped, None, 0, true).is_empty());
+    }
+
+    #[test]
+    fn target_caption_identifies_the_actual_route() {
+        assert_eq!(target_caption("asg:example-stage"), "ASG · example-stage");
+        assert_eq!(target_caption("i-123"), "Target · i-123");
     }
 
     #[test]
