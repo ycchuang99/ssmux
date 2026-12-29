@@ -18,7 +18,7 @@ From source:
 
 The script builds and opens `target/SSMux.app`.
 
-Local builds are ad-hoc signed. The release workflow requires Developer ID signing and Apple notarization before publishing new macOS packages. Older downloads may still require manual approval in Privacy & Security.
+Local builds are ad-hoc signed. The v0.7.0 retry (push branch `retry/v0.7.0`) builds the original tag with ad-hoc signatures for both macOS packages, without Apple notarization. Gatekeeper may block first launch. Other releases require Developer ID signing and Apple notarization before publishing new macOS packages. Older downloads may still require manual approval in Privacy & Security.
 
 Or run `cargo run --release` to launch the menu bar directly. `ssmux menubar` remains an explicit launch command. No arguments open only the menu bar; use `--config PATH` to select a different configuration file.
 
@@ -132,7 +132,7 @@ Before creating a release tag, configure these repository Actions secrets:
 | `APPLE_TEAM_ID` | Developer team identifier for the signing certificate. |
 | `APPLE_APP_SPECIFIC_PASSWORD` | An app-specific password for that Apple Account. |
 
-Keep these values in Actions secrets, never in the repository. The macOS release job creates a temporary keychain, signs the CLI and app with hardened runtime and a secure timestamp, and submits both to Apple. It waits up to 20 minutes for an `Accepted` result, staples and validates the app's ticket, and checks Gatekeeper before creating the final app ZIP and checksums. Missing credentials, rejection, timeout, or verification failure stop publication; there is no ad-hoc fallback. Temporary signing material is removed on success and failure.
+Keep these values in Actions secrets, never in the repository. The macOS release job creates a temporary keychain, signs the CLI and app with hardened runtime and a secure timestamp, and submits both to Apple. It waits up to 20 minutes for an `Accepted` result, staples and validates the app's ticket, and checks Gatekeeper before creating the final app ZIP and checksums. Missing credentials, rejection, timeout, or verification failure stop publication; there is no automatic ad-hoc fallback. Temporary signing material is removed on success and failure.
 
 For a local release check, export the same variables through your secret-management workflow and run:
 
