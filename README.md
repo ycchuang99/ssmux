@@ -18,7 +18,7 @@ From source:
 
 The script builds and opens `target/SSMux.app`.
 
-Local builds are ad-hoc signed. The release workflow requires Developer ID signing and Apple notarization before publishing new macOS packages. Older downloads may still require manual approval in Privacy & Security.
+Local builds and the v0.7.0 and v0.8.0 macOS downloads use ad-hoc signing without Apple notarization. Gatekeeper may block launch. For subsequent releases, the workflow requires Developer ID signing and Apple notarization. Older downloads may still require manual approval in Privacy & Security.
 
 Or run `cargo run --release` to launch the menu bar directly. `ssmux menubar` remains an explicit launch command. No arguments open only the menu bar; use `--config PATH` to select a different configuration file.
 

@@ -19,7 +19,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-26
+          - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-26-intel
             target: x86_64-apple-darwin
@@ -49,8 +49,20 @@ jobs:
             exit 1
           fi
 
+      - name: Ad-hoc sign macOS packages for v0.8.0
+        if: runner.os == 'macOS' && github.ref_name == 'v0.8.0'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          binary="target/${TARGET}/release/ssmux"
+          codesign --force --sign - "$binary"
+          codesign --verify --strict "$binary"
+          scripts/package-macos-menubar.sh "$binary"
+          ditto -c -k --keepParent target/SSMux.app "ssmux-menubar-${GITHUB_REF_NAME}-${TARGET}.zip"
+
       - name: Sign and notarize macOS release
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.ref_name != 'v0.8.0'
         env:
           TARGET: ${{ matrix.target }}
           TMPDIR: ${{ runner.temp }}
@@ -142,8 +154,12 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            notes=()
+            if [[ "$GITHUB_REF_NAME" == v0.8.0 ]]; then
+              notes=(--notes "Session rows now show the SSM target and connection state. Search by port or combine terms across fields. Hover over the version to see the executable path. macOS packages use ad-hoc signing without Developer ID or Apple notarization. Gatekeeper may block launch.")
+            fi
             gh release create "${GITHUB_REF_NAME}" \
-              --verify-tag \
+              "${notes[@]}" --verify-tag \
               --generate-notes \
               ssmux-*.tar.gz \
               ssmux-menubar-*.zip \
