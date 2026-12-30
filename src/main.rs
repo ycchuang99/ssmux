@@ -11,6 +11,8 @@ mod menubar_popover;
 #[cfg(target_os = "macos")]
 mod menubar_row;
 #[cfg(target_os = "macos")]
+mod menubar_style;
+#[cfg(target_os = "macos")]
 mod session;
 #[cfg(target_os = "macos")]
 mod ssm;

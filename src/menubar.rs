@@ -72,6 +72,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         true,
         Some(Accelerator::new(Modifiers::META, Code::KeyQ)),
     );
+    let stop_id = MenuId::new("ssmux-stop-all");
     let search_id = MenuId::new("ssmux-search");
     let idle_pixels = include_bytes!("../assets/menu-template.rgba");
     let icons = [
@@ -109,6 +110,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         setup.id().clone(),
         search_id.clone(),
         quit.id().clone(),
+        stop_id.clone(),
     )?;
     attach_rows(
         &panel,
@@ -169,6 +171,11 @@ pub async fn run(config_path: &Path) -> Result<()> {
             Event::UserEvent(event) => {
                 manager.poll();
                 let result = (|| -> Result<()> {
+                    if event.id == stop_id {
+                        panel.close();
+                        disconnect_all(&mut manager,mtm)?;
+                        return Ok(());
+                    }
                     if event.id == *setup.id() {
                         show_setup = true;
                         if setup_task.is_none() { setup_task = Some(discover_settings(setup_tx.clone())); }
@@ -413,7 +420,7 @@ fn update_menu(
         .count();
     if *last_counts != Some((ready, pending, problems)) {
         let summary = session_summary(statuses.len(), ready, pending, problems);
-        panel.set_summary(&summary);
+        panel.set_summary(statuses.len(), ready, pending, problems);
         tray.set_tooltip(Some(format!("SSMux — {summary}")))?;
         tray.set_icon_with_as_template(Some(icons[usize::from(ready > 0)].clone()), ready == 0)?;
         *last_counts = Some((ready, pending, problems));
@@ -509,6 +516,25 @@ fn copy_text(text: &str) -> Result<()> {
     clipboard.clearContents();
     if !clipboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
         anyhow::bail!("Could not copy to the clipboard.");
+    }
+    Ok(())
+}
+
+fn disconnect_all(manager: &mut SessionManager, mtm: MainThreadMarker) -> Result<()> {
+    let count = manager.stoppable_sessions().len();
+    if count == 0 {
+        return Ok(());
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Disconnect all sessions?"));
+    let noun = if count == 1 { "session" } else { "sessions" };
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "This stops {count} active {noun} and cancels retries, including sessions hidden by search. Open connections will be interrupted."
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    alert.addButtonWithTitle(&NSString::from_str("Disconnect All"));
+    if alert.runModal() == NSAlertSecondButtonReturn {
+        manager.stop_all()?;
     }
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::menubar_style::{rgb, surface, symbol, TunnelChart, MINT, MUTED};
 use std::cell::RefCell;
 
 use anyhow::{Context, Result};
@@ -5,22 +6,32 @@ use objc2::{
     define_class, msg_send, rc::Retained, sel, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAnimationContext, NSApplication, NSBezelStyle, NSBox, NSBoxType, NSButton,
-    NSColor, NSControlSize, NSFont, NSImage, NSMenu, NSPopover, NSPopoverBehavior, NSScrollView,
-    NSSearchField, NSTextAlignment, NSTextField, NSView, NSViewController, NSWorkspace,
+    NSAccessibility, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
+    NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle, NSBox, NSBoxType, NSButton, NSColor,
+    NSControlSize, NSFont, NSImage, NSImageView, NSMenu, NSPopover, NSPopoverBehavior,
+    NSScrollView, NSSearchField, NSTextAlignment, NSTextField, NSView, NSViewController,
+    NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString};
 use tao::event_loop::EventLoopProxy;
 use tray_icon::menu::{ContextMenu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
-pub const WIDTH: f64 = 432.;
-pub const ROW_HEIGHT: f64 = 84.;
-const MAX_LIST_HEIGHT: f64 = 400.;
+pub const WIDTH: f64 = 452.;
+pub const ROW_HEIGHT: f64 = 68.;
+const MAX_LIST_HEIGHT: f64 = 458.;
 
 pub struct PopoverState {
     popover: Retained<NSPopover>,
     controller: Retained<NSViewController>,
     content: Retained<NSView>,
+    background: Retained<NSBox>,
+    hero: Retained<NSBox>,
+    logo: Retained<NSImageView>,
+    count: Retained<NSTextField>,
+    chart: Retained<TunnelChart>,
+    stop: Retained<NSButton>,
+    find: Retained<NSButton>,
+    stop_id: MenuId,
     title: Retained<NSTextField>,
     summary: Retained<NSTextField>,
     notice: Retained<NSTextField>,
@@ -49,6 +60,18 @@ define_class!(
     pub struct SessionPopover;
     unsafe impl NSObjectProtocol for SessionPopover {}
     impl SessionPopover {
+        #[unsafe(method(stopAll:))]
+        fn stop_all(&self, _sender:&NSButton){ self.send(self.ivars().stop_id.clone()); }
+        #[unsafe(method(toggleSearch:))]
+        fn toggle_search(&self,_sender:&NSButton){
+            let state=self.ivars();
+            if state.search.isHidden(){self.focus_search()}else{
+                state.search.setStringValue(&NSString::from_str(""));
+                state.search.setHidden(true);
+                self.layout(0.);
+                self.send(state.search_id.clone());
+            }
+        }
         #[unsafe(method(addSession:))]
         fn add_session(&self, _sender: &NSButton) { self.send(self.ivars().add_id.clone()); }
         #[unsafe(method(checkSetup:))]
@@ -71,6 +94,7 @@ impl SessionPopover {
         setup_id: MenuId,
         search_id: MenuId,
         quit_id: MenuId,
+        stop_id: MenuId,
     ) -> Result<Retained<Self>> {
         let mtm = MainThreadMarker::new().context("session panel requires the main thread")?;
         let popover = NSPopover::new(mtm);
@@ -79,6 +103,43 @@ impl SessionPopover {
         popover.setContentViewController(Some(&controller));
         let content = NSView::new(mtm);
         controller.setView(&content);
+        let appearance = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+        content.setAppearance(appearance.as_deref());
+        let background = surface(&content, 0x101d30, 0.);
+        let hero = surface(&content, 0x193b48, 14.);
+        let logo = symbol(
+            &content,
+            "point.3.connected.trianglepath.dotted",
+            NSRect::default(),
+        );
+        let chart = TunnelChart::new(mtm);
+        content.addSubview(&chart);
+        let count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        count.setFont(Some(&NSFont::boldSystemFontOfSize(20.)));
+        count.setTextColor(Some(&rgb(0xf2fbff)));
+        content.addSubview(&count);
+        let stop = NSButton::new(mtm);
+        stop.setBordered(false);
+        stop.setTitle(&NSString::from_str("Disconnect All"));
+        stop.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        stop.setContentTintColor(Some(&rgb(MINT)));
+        stop.setToolTip(Some(&NSString::from_str(
+            "Stop all tunnels and cancel scheduled retries",
+        )));
+        stop.setEnabled(false);
+        content.addSubview(&stop);
+        let find = NSButton::new(mtm);
+        find.setBordered(false);
+        find.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("magnifyingglass"),
+                Some(&NSString::from_str("Search sessions")),
+            )
+            .as_deref(),
+        );
+        find.setToolTip(Some(&NSString::from_str("Show or clear search (⌘F)")));
+        find.setAccessibilityLabel(Some(&NSString::from_str("Toggle session search")));
+        content.addSubview(&find);
         let title = NSTextField::labelWithString(
             &NSString::from_str(concat!("SSMux  ", env!("CARGO_PKG_VERSION"))),
             mtm,
@@ -90,13 +151,14 @@ impl SessionPopover {
         content.addSubview(&title);
         let summary = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         summary.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        summary.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        summary.setTextColor(Some(&rgb(MINT)));
         content.addSubview(&summary);
         let notice = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
         notice.setFont(Some(&NSFont::systemFontOfSize(12.)));
         notice.setHidden(true);
         content.addSubview(&notice);
         let search = NSSearchField::new(mtm);
+        search.setHidden(true);
         search.setControlSize(NSControlSize::Small);
         search.setFont(Some(&NSFont::systemFontOfSize(12.)));
         search.setPlaceholderString(Some(&NSString::from_str(
@@ -127,12 +189,12 @@ impl SessionPopover {
         add.setControlSize(NSControlSize::Small);
         add.setFont(Some(&NSFont::systemFontOfSize(12.)));
         add.setBordered(false);
-        add.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        add.setContentTintColor(Some(&rgb(MINT)));
         content.addSubview(&add);
         let setup_status = NSTextField::labelWithString(&NSString::from_str("Local setup"), mtm);
         setup_status.setFont(Some(&NSFont::systemFontOfSize(12.)));
         setup_status.setAlignment(NSTextAlignment::Right);
-        setup_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        setup_status.setTextColor(Some(&rgb(MUTED)));
         content.addSubview(&setup_status);
         let setup = NSButton::new(mtm);
         setup.setBezelStyle(NSBezelStyle::Push);
@@ -168,7 +230,7 @@ impl SessionPopover {
         ))?;
         let more = NSButton::new(mtm);
         more.setTitle(&NSString::from_str("…"));
-        more.setBezelStyle(NSBezelStyle::Push);
+        more.setBordered(false);
         more.setControlSize(NSControlSize::Small);
         more.setFont(Some(&NSFont::systemFontOfSize(12.)));
         more.setAccessibilityLabel(Some(&NSString::from_str("SSMux Actions")));
@@ -186,6 +248,14 @@ impl SessionPopover {
             popover,
             controller,
             content,
+            background,
+            hero,
+            logo,
+            chart,
+            count,
+            stop,
+            find,
+            stop_id,
             title,
             summary,
             notice,
@@ -208,6 +278,10 @@ impl SessionPopover {
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         unsafe {
+            this.ivars().stop.setTarget(Some(&this));
+            this.ivars().stop.setAction(Some(sel!(stopAll:)));
+            this.ivars().find.setTarget(Some(&this));
+            this.ivars().find.setAction(Some(sel!(toggleSearch:)));
             this.ivars().add.setTarget(Some(&this));
             this.ivars().add.setAction(Some(sel!(addSession:)));
             this.ivars().setup.setTarget(Some(&this));
@@ -225,6 +299,8 @@ impl SessionPopover {
     }
 
     pub fn focus_search(&self) {
+        self.ivars().search.setHidden(false);
+        self.layout(0.);
         unsafe {
             self.ivars().search.selectText(None);
         }
@@ -311,12 +387,22 @@ impl SessionPopover {
                 + 12.
         };
         let footer_height = 40. + notice_height;
-        let height = visible_height + 94. + footer_height;
-        set_frame(&state.title, rect(14., height - 30., WIDTH - 68., 20.));
-        set_frame(&state.summary, rect(14., height - 49., WIDTH - 28., 18.));
-        set_frame(&state.more, rect(WIDTH - 38., height - 34., 24., 24.));
-        set_frame(&state.search, rect(14., height - 82., WIDTH - 28., 24.));
-        set_frame(&state.header_rule, rect(12., height - 94., WIDTH - 24., 1.));
+        let header = if state.search.isHidden() { 134. } else { 170. };
+        let height = visible_height + header + footer_height;
+        set_frame(&state.background, rect(0., 0., WIDTH, height));
+        set_frame(&state.logo, rect(19., height - 37., 24., 24.));
+        set_frame(&state.title, rect(50., height - 35., WIDTH - 146., 21.));
+        set_frame(&state.find, rect(WIDTH - 80., height - 40., 30., 30.));
+        set_frame(&state.more, rect(WIDTH - 46., height - 40., 30., 30.));
+        set_frame(&state.hero, rect(17., height - 128., WIDTH - 34., 78.));
+        set_frame(&state.chart, rect(WIDTH - 184., height - 122., 154., 66.));
+        set_frame(&state.count, rect(32., height - 90., WIDTH - 220., 28.));
+        set_frame(&state.summary, rect(32., height - 113., WIDTH - 220., 19.));
+        set_frame(&state.search, rect(17., height - 162., WIDTH - 34., 26.));
+        set_frame(
+            &state.header_rule,
+            rect(17., height - header, WIDTH - 34., 1.),
+        );
         set_frame(
             &state.scroll,
             rect(0., footer_height, WIDTH, visible_height),
@@ -325,9 +411,10 @@ impl SessionPopover {
             &state.footer_rule,
             rect(12., footer_height, WIDTH - 24., 1.),
         );
-        set_frame(&state.add, rect(8., 7., 132., 26.));
-        set_frame(&state.setup_status, rect(WIDTH - 252., 11., 214., 18.));
-        set_frame(&state.setup, rect(WIDTH - 36., 7., 24., 26.));
+        set_frame(&state.add, rect(8., 7., 115., 26.));
+        set_frame(&state.setup_status, rect(123., 11., WIDTH - 284., 18.));
+        set_frame(&state.setup, rect(WIDTH - 157., 7., 26., 26.));
+        set_frame(&state.stop, rect(WIDTH - 126., 7., 112., 26.));
         state.notice.setHidden(notice_height == 0.);
         set_frame(
             &state.notice,
@@ -350,16 +437,20 @@ impl SessionPopover {
         }
     }
 
-    pub fn set_summary(&self, text: &str) {
-        if self.ivars().summary.stringValue().to_string() == text {
-            return;
-        }
-        self.ivars()
-            .summary
-            .setStringValue(&NSString::from_str(text));
-        self.ivars()
-            .summary
-            .setToolTip(Some(&NSString::from_str(text)));
+    pub fn set_summary(&self, total: usize, ready: usize, pending: usize, issues: usize) {
+        let state = self.ivars();
+        let off = total - ready - pending - issues;
+        state.chart.update([ready, pending, off, issues]);
+        state
+            .count
+            .setStringValue(&NSString::from_str(&format!("{ready} / {total} ready")));
+        let text = format!(
+            "{off} off  ·  {pending} pending  ·  {issues} {}",
+            if issues == 1 { "issue" } else { "issues" }
+        );
+        state.summary.setStringValue(&NSString::from_str(&text));
+        state.summary.setToolTip(Some(&NSString::from_str(&text)));
+        state.stop.setEnabled(ready + pending > 0);
     }
 
     pub fn set_setup_status(&self, text: &str) {

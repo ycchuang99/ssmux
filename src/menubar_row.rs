@@ -1,3 +1,4 @@
+use crate::menubar_style::{rgb, surface, symbol, AMBER, MINT, MUTED};
 use std::cell::{Cell, RefCell};
 
 use crate::{
@@ -12,7 +13,7 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSBezelStyle, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSControlSize, NSFont, NSImage, NSImageSymbolConfiguration, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTextAlignment, NSTextField, NSTitlePosition, NSView, NSWorkspace,
+    NSProgressIndicatorStyle, NSSwitch, NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use tao::event_loop::EventLoopProxy;
@@ -22,9 +23,15 @@ pub struct RowState {
     view: Retained<NSView>,
     header: Retained<NSView>,
     details: Retained<NSView>,
+    metadata: Retained<NSView>,
+    info: Retained<NSButton>,
+    show_metadata: Cell<bool>,
     disclosure: Retained<NSButton>,
     expanded: Cell<bool>,
-    button: Retained<NSButton>,
+    button: Retained<NSSwitch>,
+    tile: Retained<NSBox>,
+    alert: Retained<NSBox>,
+    retry: Retained<NSButton>,
     action: MenuId,
     actions: Submenu,
     recovery_action: MenuId,
@@ -62,7 +69,7 @@ define_class!(
             self.send(self.ivars().recovery_action.clone());
         }
         #[unsafe(method(toggleSession:))]
-        fn toggle_session(&self, _sender: &NSButton) {
+        fn toggle_session(&self, _sender: &objc2_app_kit::NSControl) {
             self.send(self.ivars().action.clone());
         }
         #[unsafe(method(copyAddress:))]
@@ -73,10 +80,17 @@ define_class!(
         fn show_actions(&self, sender: &NSButton) {
             crate::menubar_popover::show_action_menu(&self.ivars().actions, sender);
         }
+        #[unsafe(method(toggleMetadata:))]
+        fn toggle_metadata(&self, _: &NSButton){
+            let row=self.ivars();
+            row.show_metadata.set(!row.show_metadata.get());
+            self.layout();
+        }
         #[unsafe(method(toggleDetails:))]
         fn toggle_details(&self, _sender: &NSButton) {
             let row = self.ivars();
             row.expanded.set(!row.expanded.get());
+            row.show_metadata.set(false);
             self.update_disclosure();
             self.layout();
         }
@@ -102,58 +116,73 @@ impl ConnectionRow {
         } else {
             connection.name.clone()
         };
-        let name = label(&title, rect(40., 54., WIDTH - 184., 20.), mtm);
+        let tile = surface(&header, 0x213149, 10.);
+        tile.setFrame(rect(17., 17., 34., 34.));
+        let name = label(&title, rect(61., 35., WIDTH - 204., 20.), mtm);
         name.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
+        name.sizeToFit();
+        name.setFrame(rect(
+            61.,
+            35.,
+            name.frame().size.width.min(WIDTH - 210.),
+            20.,
+        ));
         name.setToolTip(Some(&NSString::from_str(&connection.name)));
         header.addSubview(&name);
         let address = crate::menubar::local_address(connection);
         let route = label(
             address.as_deref().unwrap_or("No local address"),
-            rect(40., 32., 200., 20.),
+            rect(61., 13., 170., 20.),
             mtm,
         );
         route.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12., 0.)));
         route.setTextColor(Some(&NSColor::secondaryLabelColor()));
         route.sizeToFit();
+        route.setFrame(rect(61., 13., route.frame().size.width.min(134.), 18.));
         header.addSubview(&route);
         let copy = icon_button("doc.on.doc", "Copy Local Address", mtm);
-        copy.setFrame(rect(44. + route.frame().size.width, 26., 28., 28.));
+        copy.setFrame(rect(WIDTH - 124., 19., 28., 30.));
         copy.setHidden(address.is_none());
         copy.setAccessibilityLabel(Some(&NSString::from_str(&format!(
             "Copy local address for {}",
             connection.name
         ))));
         header.addSubview(&copy);
-        let target_text = target_caption(&connection.target);
-        let target = label(&target_text, rect(40., 9., WIDTH - 56., 18.), mtm);
-        target.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        target.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        target.setToolTip(Some(&NSString::from_str(&target_text)));
-        header.addSubview(&target);
-        let state_label = label("", rect(WIDTH - 202., 31., 184., 18.), mtm);
-        state_label.setAlignment(NSTextAlignment::Right);
+        let state_x = route.frame().origin.x + route.frame().size.width + 10.;
+        let state_label = label("", rect(state_x, 13., WIDTH - 128. - state_x, 18.), mtm);
         state_label.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        state_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         header.addSubview(&state_label);
-        let dot = label("○", rect(16., 31., 16., 18.), mtm);
-        dot.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
+        let dot = label("○", rect(17., 22., 34., 24.), mtm);
+        dot.setAlignment(NSTextAlignment::Center);
+        dot.setFont(Some(&NSFont::boldSystemFontOfSize(17.)));
         header.addSubview(&dot);
         let spinner = NSProgressIndicator::new(mtm);
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(NSControlSize::Small);
         spinner.setIndeterminate(true);
         spinner.setDisplayedWhenStopped(false);
-        spinner.setFrame(rect(14., 32., 16., 16.));
+        spinner.setFrame(rect(26., 26., 16., 16.));
         spinner.setHidden(true);
         header.addSubview(&spinner);
+        let alert = surface(&view, 0x392c2b, 11.);
+        let retry = NSButton::new(mtm);
+        retry.setTitle(&NSString::from_str("Retry"));
+        retry.setControlSize(NSControlSize::Small);
+        retry.setBezelStyle(NSBezelStyle::Push);
+        retry.setContentTintColor(Some(&rgb(AMBER)));
+        retry.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "Retry {}",
+            connection.name
+        ))));
+        view.addSubview(&retry);
         let status = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
         status.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
-        status.setTextColor(Some(&NSColor::labelColor()));
+        status.setTextColor(Some(&rgb(AMBER)));
         status.setHidden(true);
         view.addSubview(&status);
         let hint = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
         hint.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        hint.setTextColor(Some(&rgb(0xe5ccbb)));
         view.addSubview(&hint);
         let recovery = NSButton::new(mtm);
         recovery.setBezelStyle(NSBezelStyle::Push);
@@ -161,28 +190,43 @@ impl ConnectionRow {
         recovery.setFont(Some(&NSFont::systemFontOfSize(12.)));
         recovery.setHidden(true);
         view.addSubview(&recovery);
-        let button = NSButton::new(mtm);
-        button.setFrame(rect(WIDTH - 136., 52., 94., 24.));
-        button.setBezelStyle(NSBezelStyle::Push);
+        let button = NSSwitch::new(mtm);
         button.setControlSize(NSControlSize::Small);
-        button.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        button.setFrame(rect(WIDTH - 92., 20., 42., 28.));
         header.addSubview(&button);
         let disclosure = icon_button("chevron.right", "Show Session Details", mtm);
-        disclosure.setFrame(rect(8., 50., 28., 28.));
+        disclosure.setFrame(rect(63. + name.frame().size.width, 31., 22., 26.));
         header.addSubview(&disclosure);
-        let more = NSButton::new(mtm);
-        more.setFrame(rect(WIDTH - 38., 52., 26., 24.));
-        more.setBezelStyle(NSBezelStyle::Push);
-        more.setControlSize(NSControlSize::Small);
-        more.setFont(Some(&NSFont::systemFontOfSize(12.)));
-        more.setTitle(&NSString::from_str("…"));
+        let hit = NSButton::new(mtm);
+        hit.setFrame(rect(12., 4., disclosure.frame().origin.x - 12., 60.));
+        hit.setTitle(&NSString::from_str(""));
+        hit.setBordered(false);
+        hit.setTransparent(true);
+        hit.setAccessibilityElement(false);
+        hit.setToolTip(Some(&NSString::from_str(&format!(
+            "{}  ·  {}",
+            connection.name,
+            target_caption(&connection.target)
+        ))));
+        header.addSubview(&hit);
+        let more = icon_button("ellipsis", "Session Actions", mtm);
+        more.setFrame(rect(WIDTH - 47., 19., 30., 30.));
         more.setAccessibilityLabel(Some(&NSString::from_str(&format!(
             "Actions for {}",
             connection.name
         ))));
         more.setToolTip(Some(&NSString::from_str("Session Actions")));
         header.addSubview(&more);
-        let details = session_details(connection, mtm);
+        let metadata = session_metadata(connection, mtm);
+        view.addSubview(&metadata);
+        let details = route_card(connection, mtm);
+        let info = icon_button("info.circle", "Full connection details", mtm);
+        info.setFrame(rect(WIDTH - 62., 62., 26., 26.));
+        info.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "Full connection details for {}",
+            connection.name
+        ))));
+        details.addSubview(&info);
         view.addSubview(&details);
         let separator = NSBox::new(mtm);
         separator.setBoxType(NSBoxType::Separator);
@@ -192,9 +236,15 @@ impl ConnectionRow {
             view,
             header,
             details,
+            metadata,
+            info,
+            show_metadata: Cell::new(false),
             disclosure,
             expanded: Cell::new(false),
             button,
+            tile,
+            alert,
+            retry,
             action,
             actions: actions.clone(),
             recovery_action,
@@ -213,6 +263,12 @@ impl ConnectionRow {
         });
         let row: Retained<Self> = unsafe { msg_send![super(row), init] };
         unsafe {
+            row.ivars().info.setTarget(Some(&row));
+            row.ivars().info.setAction(Some(sel!(toggleMetadata:)));
+            hit.setTarget(Some(&row));
+            hit.setAction(Some(sel!(toggleDetails:)));
+            row.ivars().retry.setTarget(Some(&row));
+            row.ivars().retry.setAction(Some(sel!(toggleSession:)));
             row.ivars().recovery.setTarget(Some(&row));
             row.ivars().recovery.setAction(Some(sel!(recoverSession:)));
             row.ivars().button.setTarget(Some(&row));
@@ -240,39 +296,65 @@ impl ConnectionRow {
     fn layout(&self) {
         let row = self.ivars();
         let expanded = row.expanded.get();
+        let show_metadata = expanded && row.show_metadata.get();
+        row.metadata.setHidden(!show_metadata);
+        row.info.setAccessibilityExpanded(show_metadata);
+        let metadata_height = if show_metadata {
+            row.metadata.frame().size.height
+        } else {
+            0.
+        };
+        row.details
+            .setFrameOrigin(NSPoint::new(16., metadata_height));
         let details_height = if expanded {
-            row.details.frame().size.height
+            row.details.frame().size.height + metadata_height
         } else {
             0.
         };
         row.details.setHidden(!expanded);
-        let status_height = if row.status.isHidden() {
-            0.
+        let problem = !row.status.isHidden();
+        let has_hint = !row.hint.stringValue().is_empty();
+        let hint_width = WIDTH - if problem { 168. } else { 60. };
+        let status_height = if problem {
+            text_height(&row.status, hint_width) + 3.
         } else {
-            text_height(&row.status, WIDTH - 56.) + 6.
-        };
-        let hint_width = WIDTH - if row.recovery.isHidden() { 56. } else { 152. };
-        let hint_height = if row.hint.stringValue().is_empty() {
             0.
-        } else {
-            text_height(&row.hint, hint_width).max(24.) + 8.
         };
-        row.hint.setFrame(rect(
-            40.,
-            details_height + 8.,
-            hint_width,
-            (hint_height - 8.).max(0.),
+        let hint_height = if has_hint {
+            text_height(&row.hint, hint_width)
+        } else {
+            0.
+        };
+        let message_height = if has_hint || problem {
+            (status_height + hint_height).max(if problem { 52. } else { 18. }) + 30.
+        } else {
+            0.
+        };
+        row.alert.setHidden(message_height == 0.);
+        row.alert.setFrame(rect(
+            17.,
+            details_height + 9.,
+            WIDTH - 34.,
+            (message_height - 9.).max(0.),
         ));
-        row.hint.setHidden(hint_height == 0.);
-        row.recovery
-            .setFrame(rect(WIDTH - 106., details_height + 8., 90., 24.));
         row.status.setFrame(rect(
-            40.,
-            details_height + hint_height + 6.,
-            WIDTH - 56.,
-            (status_height - 6.).max(0.),
+            29.,
+            details_height + message_height - 10. - status_height,
+            hint_width,
+            status_height,
         ));
-        let height = ROW_HEIGHT + status_height + hint_height + details_height;
+        row.hint.setFrame(rect(
+            29.,
+            details_height + message_height - 10. - status_height - hint_height,
+            hint_width,
+            hint_height,
+        ));
+        row.hint.setHidden(!has_hint);
+        row.recovery
+            .setFrame(rect(WIDTH - 125., details_height + 16., 96., 24.));
+        row.retry
+            .setFrame(rect(WIDTH - 125., details_height + 43., 96., 24.));
+        let height = ROW_HEIGHT + message_height + details_height;
         row.header
             .setFrame(rect(0., height - ROW_HEIGHT, WIDTH, ROW_HEIGHT));
         let mut frame = row.view.frame();
@@ -316,6 +398,12 @@ impl ConnectionRow {
         retry_attempt: u8,
     ) {
         let row = self.ivars();
+        // AppKit toggles the switch before dispatching its action. A failed retry
+        // can return to the same error without changing the cached row status.
+        let desired = isize::from(state.is_active() && state != ConnectionState::Stopping);
+        if row.button.state() != desired {
+            row.button.setState(desired);
+        }
         let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         if row.last_status.borrow().as_ref().is_some_and(|last| {
             last.state == state
@@ -334,23 +422,13 @@ impl ConnectionRow {
             reduce_motion,
         });
         let (action, status, color) = match state {
-            ConnectionState::Running => ("Disconnect", "Tunnel Ready", NSColor::systemGreenColor()),
-            ConnectionState::Connecting => ("Cancel", "Connecting…", NSColor::systemOrangeColor()),
-            ConnectionState::Reconnecting => (
-                "Cancel",
-                "Waiting to Reconnect…",
-                NSColor::systemOrangeColor(),
-            ),
-            ConnectionState::Disconnected => (
-                "Reconnect",
-                "Connection Interrupted",
-                NSColor::systemOrangeColor(),
-            ),
-            ConnectionState::Stopping => {
-                ("Disconnect", "Disconnecting…", NSColor::systemOrangeColor())
-            }
-            ConnectionState::Stopped => ("Connect", "Disconnected", NSColor::secondaryLabelColor()),
-            ConnectionState::Failed => ("Reconnect", "Failed", NSColor::systemRedColor()),
+            ConnectionState::Running => ("Disconnect", "Tunnel Ready", rgb(MINT)),
+            ConnectionState::Connecting => ("Cancel", "Connecting…", rgb(AMBER)),
+            ConnectionState::Reconnecting => ("Cancel", "Retry pending", rgb(AMBER)),
+            ConnectionState::Disconnected => ("Reconnect", "Interrupted", rgb(AMBER)),
+            ConnectionState::Stopping => ("Disconnect", "Disconnecting…", rgb(AMBER)),
+            ConnectionState::Stopped => ("Connect", "Off", rgb(MUTED)),
+            ConnectionState::Failed => ("Reconnect", "Failed", rgb(AMBER)),
         };
         let problem = matches!(
             state,
@@ -370,6 +448,15 @@ impl ConnectionRow {
         } else {
             status_text
         };
+        row.state_label.setTextColor(Some(&color));
+        row.tile.setFillColor(&rgb(if problem {
+            0x432f2d
+        } else if state == ConnectionState::Running {
+            0x183b40
+        } else {
+            0x213149
+        }));
+        row.retry.setHidden(!problem || row.interactive);
         row.state_label.setStringValue(&NSString::from_str(status));
         row.state_label
             .setToolTip(Some(&NSString::from_str(status_description)));
@@ -428,7 +515,6 @@ impl ConnectionRow {
         } else {
             action
         };
-        row.button.setTitle(&NSString::from_str(action));
         row.button
             .setEnabled(!row.interactive && state != ConnectionState::Stopping);
         row.button
@@ -459,7 +545,7 @@ fn status_hint(
             .map(|kind| kind.suggestion().to_owned())
             .unwrap_or_else(|| "Open Details for the diagnostic output.".to_owned())
     } else if state == ConnectionState::Reconnecting {
-        format!("Retry {retry_attempt} of 3 · Click Cancel to stop.")
+        format!("Retry {retry_attempt} of 3 · Switch off to cancel.")
     } else {
         String::new()
     }
@@ -483,7 +569,72 @@ fn destination(connection: &ConnectionConfig) -> String {
     }
 }
 
-fn session_details(connection: &ConnectionConfig, mtm: MainThreadMarker) -> Retained<NSView> {
+fn route_nodes(c: &ConnectionConfig) -> [(&'static str, &'static str, String); 3] {
+    let (kind, hop) = match c.target.strip_prefix("asg:") {
+        Some(group) => ("Auto Scaling group", group),
+        None => ("SSM target", c.target.as_str()),
+    };
+    let remote = c
+        .parameters
+        .get("host")
+        .and_then(|s| s.split_once('.'))
+        .filter(|(_, domain)| domain.ends_with(".rds.amazonaws.com"));
+    let (label, value) = match remote {
+        Some((db, _)) => (
+            "RDS",
+            match c.parameters.get("portNumber") {
+                Some(port) => format!("{db}:{port}"),
+                None => db.to_string(),
+            },
+        ),
+        None => ("Destination", destination(c)),
+    };
+    [
+        (
+            "desktopcomputer",
+            "Local",
+            crate::menubar::local_address(c).unwrap_or_else(|| "No local port".into()),
+        ),
+        ("server.rack", kind, hop.to_owned()),
+        ("cylinder", label, value),
+    ]
+}
+
+fn route_card(connection: &ConnectionConfig, mtm: MainThreadMarker) -> Retained<NSView> {
+    let height = 96.;
+    let width = WIDTH - 56.;
+    let details = NSView::initWithFrame(NSView::alloc(mtm), rect(16., 0., WIDTH - 32., height));
+    let background = surface(&details, 0x192a40, 13.);
+    background.setFrame(rect(0., 8., WIDTH - 32., height - 8.));
+    let hop_width = width / 3.;
+    for (i, (icon, title, value)) in route_nodes(connection).into_iter().enumerate() {
+        let x = 12. + i as f64 * hop_width;
+        let center = x + hop_width / 2.;
+        let circle = surface(&details, 0x1c4348, 15.);
+        circle.setFrame(rect(center - 15., height - 40., 30., 30.));
+        symbol(&details, icon, rect(center - 9., height - 34., 18., 18.));
+        if i < 2 {
+            symbol(
+                &details,
+                "arrow.right",
+                rect(x + hop_width - 9., height - 34., 18., 18.),
+            );
+        }
+        let caption = label(title, rect(x, height - 60., hop_width, 16.), mtm);
+        caption.setFont(Some(&NSFont::systemFontOfSize(11.)));
+        caption.setTextColor(Some(&rgb(MUTED)));
+        caption.setAlignment(NSTextAlignment::Center);
+        details.addSubview(&caption);
+        let field = label(&value, rect(x + 1., height - 77., hop_width - 2., 17.), mtm);
+        field.setFont(Some(&NSFont::boldSystemFontOfSize(11.)));
+        field.setToolTip(Some(&NSString::from_str(&value)));
+        field.setAlignment(NSTextAlignment::Center);
+        details.addSubview(&field);
+    }
+    details
+}
+
+fn session_metadata(connection: &ConnectionConfig, mtm: MainThreadMarker) -> Retained<NSView> {
     let width = WIDTH - 56.;
     let destination = detail_field("Destination", &destination(connection), width, mtm);
     let target = detail_field("SSM Target", &connection.target, width, mtm);
@@ -503,15 +654,8 @@ fn session_details(connection: &ConnectionConfig, mtm: MainThreadMarker) -> Reta
     let height =
         destination.frame().size.height + target.frame().size.height + metadata_height + 48.;
     let details = NSView::initWithFrame(NSView::alloc(mtm), rect(16., 0., WIDTH - 32., height));
-    let background = NSBox::new(mtm);
-    background.setBoxType(NSBoxType::Custom);
-    background.setTitlePosition(NSTitlePosition::NoTitle);
-    background.setBorderWidth(0.5);
-    background.setBorderColor(&NSColor::separatorColor());
-    background.setFillColor(&NSColor::controlBackgroundColor());
-    background.setCornerRadius(6.);
+    let background = surface(&details, 0x192a40, 13.);
     background.setFrame(rect(0., 8., WIDTH - 32., height - 8.));
-    details.addSubview(&background);
     let mut y = height - 12.;
     for field in [&destination, &target] {
         y -= field.frame().size.height;
@@ -617,9 +761,31 @@ mod tests {
         );
         assert_eq!(
             status_hint(ConnectionState::Reconnecting, None, 2, false),
-            "Retry 2 of 3 · Click Cancel to stop."
+            "Retry 2 of 3 · Switch off to cancel."
         );
         assert!(!status_hint(ConnectionState::Stopped, None, 0, true).is_empty());
+    }
+
+    #[test]
+    fn route_keeps_the_forwarding_group_separate_from_the_database() {
+        let connection:ConnectionConfig=toml::from_str("name='prod'\ntarget='asg:example-stage'\n[parameters]\nhost='prod.abc.ap-northeast-1.rds.amazonaws.com'\nlocalPortNumber='13310'\nportNumber='3306'").unwrap();
+        let nodes = route_nodes(&connection);
+        assert_eq!(nodes[0].2, "localhost:13310");
+        assert_eq!(nodes[1].2, "example-stage");
+        assert_eq!(nodes[2].2, "prod:3306");
+        assert_eq!(
+            destination(&connection),
+            "prod.abc.ap-northeast-1.rds.amazonaws.com:3306"
+        );
+    }
+
+    #[test]
+    fn custom_routes_do_not_invent_ports_or_database_names() {
+        let connection: ConnectionConfig = toml::from_str("name='custom'\ntarget='i-123'").unwrap();
+        let nodes = route_nodes(&connection);
+        assert_eq!(nodes[0].2, "No local port");
+        assert_eq!(nodes[1].2, "i-123");
+        assert_eq!(nodes[2].1, "Destination");
     }
 
     #[test]

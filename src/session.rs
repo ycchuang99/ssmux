@@ -394,6 +394,28 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn stoppable_sessions(&self) -> Vec<String> {
+        self.connections
+            .iter()
+            .filter(|(_, c)| {
+                c.status.state.is_active() && c.status.state != ConnectionState::Stopping
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub fn stop_all(&mut self) -> Result<()> {
+        // Use the same path as an individual stop so retries are cancelled too.
+        let mut failures = Vec::new();
+        for name in self.stoppable_sessions() {
+            if let Err(error) = self.stop(&name) {
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    }
+
     pub fn poll(&mut self) {
         let sleep_time = elapsed_sleep();
         let woke = match (self.sleep_time, sleep_time) {
@@ -678,6 +700,52 @@ mod tests {
         .await;
         wait_for(&mut manager, |status| status.pid.is_none()).await;
         assert_eq!(manager.statuses()[0].state, ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn stop_all_stops_children_and_retries_but_keeps_inactive_diagnostics() {
+        let mut cfg = config();
+        for name in ["waiting", "failed", "idle"] {
+            let mut other = cfg.connections[0].clone();
+            other.name = name.into();
+            other.auto_reconnect = true;
+            cfg.connections.push(other);
+        }
+        let mut manager = SessionManager::new(cfg);
+        attach_child(&mut manager, "sleep 20");
+        manager
+            .connections
+            .get_mut("waiting")
+            .unwrap()
+            .finish_failure(FailureKind::Network, Instant::now());
+        manager
+            .connections
+            .get_mut("failed")
+            .unwrap()
+            .finish_failure(FailureKind::Permission, Instant::now());
+        assert_eq!(manager.stoppable_sessions(), ["test", "waiting"]);
+        manager.stop_all().unwrap();
+        assert!(manager.stoppable_sessions().is_empty());
+        assert!(manager.connections["waiting"].retry_at.is_none());
+        manager.stop_all().unwrap();
+        timeout(Duration::from_secs(3), async {
+            while manager.connections["test"].status.pid.is_some() {
+                manager.poll();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for name in ["test", "waiting", "idle"] {
+            assert_eq!(
+                manager.connections[name].status.state,
+                ConnectionState::Stopped
+            );
+        }
+        assert_eq!(
+            manager.connections["failed"].status.failure_kind,
+            Some(FailureKind::Permission)
+        );
     }
 
     #[tokio::test]
