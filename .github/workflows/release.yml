@@ -2,8 +2,10 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    branches: ["retry/v0.9.0"]
+
+env:
+  RELEASE_TAG: v0.9.0
 
 permissions:
   contents: read
@@ -19,7 +21,7 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-26
             target: aarch64-apple-darwin
           - os: macos-26-intel
             target: x86_64-apple-darwin
@@ -27,6 +29,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.9.0
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -43,14 +47,14 @@ jobs:
           set -euo pipefail
           binary="target/${TARGET}/release/ssmux"
           version=$("${binary}" --version | awk 'NR == 1 { print $2 }')
-          tag_version="${GITHUB_REF_NAME#v}"
+          tag_version="${RELEASE_TAG#v}"
           if [[ "${version}" != "${tag_version}" ]]; then
-            echo "Git tag ${GITHUB_REF_NAME} does not match Cargo version ${version}" >&2
+            echo "Git tag ${RELEASE_TAG} does not match Cargo version ${version}" >&2
             exit 1
           fi
 
       - name: Ad-hoc sign macOS packages for v0.9.0
-        if: runner.os == 'macOS' && github.ref_name == 'v0.9.0'
+        if: runner.os == 'macOS' && env.RELEASE_TAG == 'v0.9.0'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -59,10 +63,10 @@ jobs:
           codesign --force --sign - "$binary"
           codesign --verify --strict "$binary"
           scripts/package-macos-menubar.sh "$binary"
-          ditto -c -k --keepParent target/SSMux.app "ssmux-menubar-${GITHUB_REF_NAME}-${TARGET}.zip"
+          ditto -c -k --keepParent target/SSMux.app "ssmux-menubar-${RELEASE_TAG}-${TARGET}.zip"
 
       - name: Sign and notarize macOS release
-        if: runner.os == 'macOS' && github.ref_name != 'v0.9.0'
+        if: runner.os == 'macOS' && env.RELEASE_TAG != 'v0.9.0'
         env:
           TARGET: ${{ matrix.target }}
           TMPDIR: ${{ runner.temp }}
@@ -74,7 +78,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           scripts/notarize-macos.sh "target/${TARGET}/release/ssmux" \
-            "ssmux-menubar-${GITHUB_REF_NAME}-${TARGET}.zip"
+            "ssmux-menubar-${RELEASE_TAG}-${TARGET}.zip"
 
       - name: Clean up macOS signing files
         if: always() && runner.os == 'macOS'
@@ -87,7 +91,7 @@ jobs:
 
       - name: Package release artifact
         env:
-          ARTIFACT_NAME: ssmux-${{ github.ref_name }}-${{ matrix.target }}
+          ARTIFACT_NAME: ssmux-${{ env.RELEASE_TAG }}-${{ matrix.target }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -96,7 +100,7 @@ jobs:
             ssmux
           if [[ "${RUNNER_OS}" == "macOS" ]]; then
             shasum -a 256 "${ARTIFACT_NAME}.tar.gz" > "${ARTIFACT_NAME}.sha256"
-            menubar_artifact="ssmux-menubar-${GITHUB_REF_NAME}-${TARGET}.zip"
+            menubar_artifact="ssmux-menubar-${RELEASE_TAG}-${TARGET}.zip"
             test -f "${menubar_artifact}"
             shasum -a 256 "${menubar_artifact}" > "${menubar_artifact}.sha256"
           else
@@ -108,8 +112,8 @@ jobs:
         with:
           name: ${{ matrix.target }}
           path: |
-            ssmux-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
-            ssmux-${{ github.ref_name }}-${{ matrix.target }}.sha256
+            ssmux-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz
+            ssmux-${{ env.RELEASE_TAG }}-${{ matrix.target }}.sha256
           if-no-files-found: error
 
       - name: Upload menu bar app artifact
@@ -118,8 +122,8 @@ jobs:
         with:
           name: ssmux-menubar-${{ matrix.target }}
           path: |
-            ssmux-menubar-${{ github.ref_name }}-${{ matrix.target }}.zip
-            ssmux-menubar-${{ github.ref_name }}-${{ matrix.target }}.zip.sha256
+            ssmux-menubar-${{ env.RELEASE_TAG }}-${{ matrix.target }}.zip
+            ssmux-menubar-${{ env.RELEASE_TAG }}-${{ matrix.target }}.zip.sha256
           if-no-files-found: error
 
   publish:
@@ -133,6 +137,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/v0.9.0
           fetch-depth: 0
 
       - name: Download release artifacts
@@ -153,12 +158,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             notes=()
-            if [[ "$GITHUB_REF_NAME" == v0.9.0 ]]; then
+            if [[ "$RELEASE_TAG" == v0.9.0 ]]; then
               notes=(--notes "The new menu bar panel adds native switches, a live tunnel overview, expandable routes, inline recovery actions and a confirmation before disconnecting all sessions. macOS packages use ad-hoc signing without Developer ID or Apple notarization. Gatekeeper may block launch.")
             fi
-            gh release create "${GITHUB_REF_NAME}" \
+            gh release create "${RELEASE_TAG}" \
               "${notes[@]}" --verify-tag \
               --generate-notes \
               ssmux-*.tar.gz \
@@ -170,7 +175,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          gh release download "${GITHUB_REF_NAME}" --dir published-assets \
+          gh release download "${RELEASE_TAG}" --dir published-assets \
             --pattern 'ssmux-*.tar.gz' --pattern 'ssmux-menubar-*.zip'
 
       - name: Check out Homebrew tap
@@ -186,7 +191,7 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           python3 scripts/update-homebrew.py \
             --version "${version}" \
             --assets-dir published-assets \
